@@ -134,6 +134,13 @@ describe('解锁与会话', () => {
   });
 
   it('设置 PUT 能落库三个安全字段（此前漏映射：响应 200 但值不变）', async () => {
+    // 单跑（vitest -t）会跳过前面的解锁用例：用例自己备会话，不依赖执行顺序
+    if (!session) {
+      const unlocked = await api('/api/unlock', { method: 'POST', auth: false, body: { passphrase: PP } });
+      session = unlocked.body.session || (unlocked.setCookie.match(/fk_sid=([^;]+)/) || [])[1] || '';
+    }
+    expect(!!session).toBe(true);
+
     const put = await api('/api/settings', {
       method: 'PUT',
       body: { agentExposeSecrets: true, auditMaxMB: 12, auditKeepGenerations: 5 },
