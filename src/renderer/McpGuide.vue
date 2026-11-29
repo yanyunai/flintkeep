@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue';
 import { lang, useT } from './ui/i18n';
+import { copyText as writeClipboard } from './clipboard';
 import { zh } from '../shared/i18n/zh';
 
 const zhDict: Record<string, string> = zh as any;
@@ -147,15 +148,15 @@ When done, tell me where the config was written (or which command you used), how
 }
 
 async function copy(text: string, key: string) {
-  try {
-    await navigator.clipboard.writeText(text);
-    copied.value = key;
-    setTimeout(() => {
-      if (copied.value === key) copied.value = '';
-    }, 1600);
-  } catch {
+  // 统一入口：Electron 里渲染进程没有 clipboard-write 权限，必须走 preload 桥接
+  if (!(await writeClipboard(text))) {
     copied.value = 'fail';
+    return;
   }
+  copied.value = key;
+  setTimeout(() => {
+    if (copied.value === key) copied.value = '';
+  }, 1600);
 }
 
 onMounted(load);
