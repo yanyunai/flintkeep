@@ -48,7 +48,9 @@ const PORT = Number(process.env.PORT || 8787);
 // 白名单绑定存储（只含资源 ID，不含任何密钥）
 const whitelistStore = new WhitelistStore(DATA_DIR);
 const PROXY_PORT = Number(process.env.PROXY_PORT || PORT + 1);
-const SSH_PROXY_PORT = Number(process.env.SSH_PROXY_PORT || 8789);
+// 默认跟随代理端口再 +1（8787 → 8788 → 8789，与旧行为一致）；
+// 安装版端口顺延后由主进程显式传入，避免与别的程序撞端口
+const SSH_PROXY_PORT = Number(process.env.SSH_PROXY_PORT || PROXY_PORT + 1);
 
 let vault: Vault | null = null;
 let httpServer: http.Server | null = null;
@@ -111,7 +113,11 @@ function startProxy() {
   if (!proxySrv) {
     // allowHttp 是惰性读取：用户改设置后下一次请求即生效，不用重启代理
     proxySrv = new ProxyServer(vault, PROXY_PORT, () => settings.get().proxyAllowHttp);
-    proxySrv.listen().then(() => console.log(`[proxy] 监听 http://localhost:${PROXY_PORT} (Model B 代理注入)`));
+    proxySrv
+      .listen()
+      .then(() => console.log(`[proxy] 监听 http://localhost:${PROXY_PORT} (Model B 代理注入)`))
+      // 没 catch 的话未处理的 rejection 会直接带走整个后端进程
+      .catch((e) => console.error('[proxy] 启动失败:', (e as Error).message));
   }
   if (!sshProxySrv) {
     sshProxySrv = new SshProxyServer(vault, DATA_DIR, SSH_PROXY_PORT);

@@ -219,7 +219,8 @@ function localConsoleBox() {
   // 开发态窗口是 Vite(8790) 通过代理转 /api，location.port 拿到的是 8790，所以按 dev 区分。
   const apiPort = import.meta.env.DEV ? 8787 : Number(location.port) || 8787;
   // MCP 是 stdio（由客户端拉起子进程，走 stdin/stdout），本来就没有端口，别在这编一个。
-  const ports = [`API :${apiPort}`, `PROXY :${apiPort + 1}`, 'SSH :8789', 'MCP :stdio'];
+  // 三个端口由主进程连续分配（API / API+1 / API+2），SSH 同样跟着走
+  const ports = [`API :${apiPort}`, `PROXY :${apiPort + 1}`, `SSH :${apiPort + 2}`, 'MCP :stdio'];
   for (let i = 0; i < 4; i++) {
     const y = 272 + i * 31;
     s += `<rect class="room-spine-unit" x="967" y="${y}" width="90" height="24" rx="2"/><circle class="status-led" cx="977" cy="${y + 12}" r="2.5" fill="var(--ok)" style="color:var(--ok)"/><text class="room-spine-text" x="987" y="${y + 16}" font-size="9">${ports[i]}</text>`;

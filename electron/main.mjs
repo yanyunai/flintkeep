@@ -122,6 +122,10 @@ const TRAY_TEXT = {
     lockNow: '立即锁定燧垒',
     quit: '退出',
     vault: '燧垒',
+    portBusyTitle: '端口被占用',
+    portBusyMessage: '端口 {from} 被其他程序占用',
+    portBusyDetail: 'FlintKeep 已改用 {to} 端口启动，功能不受影响。\n\n如果占端口的程序不再需要，关掉它下次就会回到 {from}。',
+    portBusyOk: '知道了',
   },
   'en-US': {
     noProjects: '(no projects registered)',
@@ -145,6 +149,10 @@ const TRAY_TEXT = {
     lockNow: 'Lock vault now',
     quit: 'Quit',
     vault: 'Vault',
+    portBusyTitle: 'Port in use',
+    portBusyMessage: 'Port {from} is taken by another program',
+    portBusyDetail: 'FlintKeep started on port {to} instead; nothing else changes.\n\nClose that program and the next start goes back to {from}.',
+    portBusyOk: 'Got it',
   },
 };
 
@@ -259,13 +267,23 @@ function waitPort(port, host = '127.0.0.1', timeoutMs = 60000) {
 }
 
 /**
- * 从首选端口往后找第一个空闲端口（最多试 20 个）。
- * 用「连不连得上」判断，不依赖 netstat：其它服务连不上就是空闲，够用。
+ * 从首选端口往后找连续 span 个都空闲的起点（最多试 20 个起点）。
+ *
+ * 为什么必须连续：后端按 API 端口派生 代理=API+1、SSH 堡垒=API+2。
+ * 只挑单体空闲端口的话，API 落到 8788 时代理就成了 8789 —— 正好撞上 SSH 堡垒的默认端口。
+ * 用「连不连得上」判断，不依赖 netstat：连不上就是空闲，够用。
  */
-async function pickFreePort(preferred, span = 20) {
-  const last = Math.min(preferred + span, 65535);
+async function pickFreePort(preferred, span = 3, tries = 20) {
+  const last = Math.min(preferred + tries, 65535 - span);
   for (let p = preferred + 1; p <= last; p += 1) {
-    if (!(await portOpen(p))) return p;
+    let allFree = true;
+    for (let q = p; q < p + span; q += 1) {
+      if (await portOpen(q)) {
+        allFree = false;
+        break;
+      }
+    }
+    if (allFree) return p;
   }
   return null;
 }
@@ -295,6 +313,9 @@ function startServer() {
   const baseEnv = {
     ...process.env,
     PORT: String(PORT),
+    // 三个端口一起交给后端：顺延后由主进程统一分配，后端不要自己按 PORT+1 / 8789 猜
+    PROXY_PORT: String(PORT + 1),
+    SSH_PROXY_PORT: String(PORT + 2),
   };
   const env = PACKAGED
     ? {
@@ -546,7 +567,8 @@ app.whenReady().then(async () => {
 
   // 端口仍被占且不是我们的后端 → 绝不能复用：那会把对方服务的响应直接当成自己的界面
   // （真实案例：用户机器上有个 python 服务占了 8787，打开应用满屏 {"error":{"message":"not found"}}）
-  if (!KEEP_EXISTING && (await portOpen(PORT))) {
+  // 源码态不顺延：Vite 的 /api 代理固定指 8787，换端口只会把开发环境搞晕
+  if (!isDev && !KEEP_EXISTING && (await portOpen(PORT))) {
     const taken = PORT;
     const free = await pickFreePort(taken);
     if (free && free !== taken) {
@@ -585,10 +607,10 @@ app.whenReady().then(async () => {
       // 不挂父窗口：窗口还没显示/被最小化时，子窗口对话框可能压根不出现
       dialog.showMessageBox({
         type: 'info',
-        title: '端口被占用',
-        message: `端口 ${from} 被其他程序占用`,
-        detail: `FlintKeep 已改用 ${to} 端口启动，功能不受影响。\n\n如果占端口的程序不再需要，关掉它下次就会回到 ${from}。`,
-        buttons: ['知道了'],
+        title: tt('portBusyTitle'),
+        message: tt('portBusyMessage', { from }),
+        detail: tt('portBusyDetail', { from, to }),
+        buttons: [tt('portBusyOk')],
         noLink: true,
       }).catch(() => {});
     };
