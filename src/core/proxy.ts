@@ -235,6 +235,97 @@ export function applyAliyunSignature(asset: any, method: string, target: URL) {
   target.search = sp.toString();
 }
 
+// ===== 百度智能云 BCE（bce-auth-v1）=====
+// 规范：https://cloud.baidu.com/doc/Reference/s/njwvz1yfu
+// 与阿里云/腾讯云不同：签的是「方法 + URI + Query + Headers」四段，header 名与值都要 UriEncode，
+// signedHeaders 段可以留空（表示用百度推荐的默认头集合）；这里显式只签 host;x-bce-date，
+// 签的头越少，代理改写头（content-type / content-length）导致验签失败的可能越小。
+
+/** BCE 的 UriEncode：RFC3986，仅 A-Za-z0-9-_.~ 保留，其余 %XX 大写；可选择性保留斜杠 */
+export function bceUriEncode(s: string, encodeSlash = true): string {
+  return encodeURIComponent(String(s))
+    .replace(/[!'()*]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase())
+    .replace(/%2F/gi, encodeSlash ? '%2F' : '/');
+}
+
+/** 签名时的 UTC 时间戳，格式 yyyy-mm-ddThh:mm:ssZ（百度只接受这个精度） */
+export function bceTimestamp(d: Date = new Date()): string {
+  return d.toISOString().replace(/\.\d{3}Z$/, 'Z');
+}
+
+/** authStringPrefix = bce-auth-v1/{ak}/{timestamp}/{expire} */
+export function bceAuthStringPrefix(ak: string, timestamp: string, expireSeconds = 1800): string {
+  return `bce-auth-v1/${ak}/${timestamp}/${expireSeconds}`;
+}
+
+/** CanonicalQueryString：逐项 UriEncode 后按整串 ASCII 排序，用 & 连接 */
+export function bceCanonicalQuery(target: URL): string {
+  const parts: string[] = [];
+  for (const [k, v] of target.searchParams.entries()) {
+    if (k.toLowerCase() === 'authorization') continue;
+    parts.push(`${bceUriEncode(k)}=${bceUriEncode(v)}`);
+  }
+  return parts.sort().join('&');
+}
+
+/** CanonicalHeaders：按「编码后的 name:value」整串排序（不是按 name 排），值两端空白先 trim */
+export function bceCanonicalHeaders(headers: Record<string, string>, signed: string[]): string {
+  const lines: string[] = [];
+  for (const raw of signed) {
+    const name = String(raw).toLowerCase();
+    const val = headers[name];
+    if (val === undefined || val === null) continue;
+    const trimmed = String(val).trim();
+    if (!trimmed) continue;
+    lines.push(`${bceUriEncode(name)}:${bceUriEncode(trimmed)}`);
+  }
+  return lines.sort().join('\n');
+}
+
+/** CanonicalRequest = 方法 + URI + Query + Headers（四段 \n 连接，Headers 段末尾不加换行） */
+export function bceCanonicalRequest(
+  method: string,
+  target: URL,
+  headers: Record<string, string>,
+  signed: string[]
+): string {
+  const uri = bceUriEncode(target.pathname || '/', false) || '/';
+  return [method.toUpperCase(), uri, bceCanonicalQuery(target), bceCanonicalHeaders(headers, signed)].join('\n');
+}
+
+/** SigningKey = HMAC-SHA256-HEX(sk, authStringPrefix) */
+export function bceSigningKey(secretAccessKey: string, authStringPrefix: string): string {
+  return hmacSha256Hex(secretAccessKey, authStringPrefix);
+}
+
+/** Signature = HMAC-SHA256-HEX(SigningKey, CanonicalRequest) */
+export function bceSignature(signingKeyHex: string, canonicalRequest: string): string {
+  return hmacSha256Hex(signingKeyHex, canonicalRequest);
+}
+
+/** 给请求加百度 BCE 签名：写 x-bce-date 与 Authorization，不碰 body/query */
+export function applyBceSignature(
+  asset: any,
+  method: string,
+  target: URL,
+  headers: Record<string, any>,
+  opts: { signedHeaders?: string[]; expireSeconds?: number; timestamp?: string } = {}
+): void {
+  const ak = String(asset.accessKeyId || '');
+  const sk = String(asset.secretAccessKey || '');
+  const ts = opts.timestamp || bceTimestamp();
+  const expire = opts.expireSeconds && opts.expireSeconds > 0 ? opts.expireSeconds : 1800;
+  const signed = (opts.signedHeaders && opts.signedHeaders.length ? opts.signedHeaders : ['host', 'x-bce-date']).map((h) =>
+    String(h).toLowerCase()
+  );
+  headers['host'] = target.host;
+  headers['x-bce-date'] = ts;
+  const prefix = bceAuthStringPrefix(ak, ts, expire);
+  const skey = bceSigningKey(sk, prefix);
+  const cr = bceCanonicalRequest(method, target, headers as Record<string, string>, signed);
+  headers['Authorization'] = `${prefix}/${signed.join(';')}/${bceSignature(skey, cr)}`;
+}
+
 /**
  * 根据资产的 proxyInject 配置，算出要注入的请求头 / 查询参数。
  * - header：注入 Authorization: Bearer <secret>，或自定义请求头名
@@ -402,6 +493,23 @@ export class ProxyServer {
           body: body || '',
         })
       );
+    } else if (mode === 'baidu' || mode === 'bce') {
+      // 百度 BCE：AK/SK 缺一不可。签名只用 host;x-bce-date 两项，body 与 query 原样转发。
+      // 'bce' 是老值（协议名），和 'baidu' 等价，避免老资产改配置才能用
+      const ak = String(asset.accessKeyId || '');
+      const sk = String(asset.secretAccessKey || '');
+      if (!ak || !sk) {
+        const missing = [!ak && 'AccessKeyId', !sk && 'SecretAccessKey'].filter(Boolean).join(' / ');
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            error: `百度云签名缺少：${missing}`,
+            hint: '百度模式需要在资产里填 AccessKeyId / SecretAccessKey（百度智能云控制台的 AK/SK）。签名有效期为 30 分钟。',
+          })
+        );
+        return;
+      }
+      applyBceSignature(asset, httpMethod, target, headers);
     }
     // 台账：记状态码 / 耗时 / 上下行字节，才能回答「这次云 API 调用成没成」
     const startedAt = Date.now();

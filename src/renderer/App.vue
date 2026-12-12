@@ -364,7 +364,7 @@ const PROXY_FIELDS = [
   {
     k: 'proxyInjectMode',
     labelKey: 'meta.field.proxyInjectMode',
-    select: ['', 'header', 'basic', 'baota', 'aws', 'aliyun', 'tencent'],
+    select: ['', 'header', 'basic', 'baota', 'aws', 'aliyun', 'tencent', 'baidu', 'bce'],
     full: true,
     hintKey: 'form.hint.proxy.mode',
   },
@@ -587,6 +587,8 @@ function linkRoleName(role?: string) {
 function optionLabel(f: any, o: any): string {
   if (o === '') return tr('form.proxyNone');
   if (f?.k === 'status') return statusLabel(String(o));
+  // bce 是百度的协议名，和 baidu 等价；单独标一下，免得下拉里两个值看不出区别
+  if (f?.k === 'proxyInjectMode' && o === 'bce') return tr('form.proxyAliasBce');
   return String(o);
 }
 

@@ -4,7 +4,12 @@ import {
   aliyunSignature,
   applyAliyunSignature,
   applyAwsSignature,
+  applyBceSignature,
   awsCanonicalRequest,
+  bceAuthStringPrefix,
+  bceCanonicalRequest,
+  bceSignature,
+  bceSigningKey,
   buildProxyInjection,
   signingKey,
 } from '../src/core/proxy';
@@ -110,5 +115,93 @@ describe('代理注入', () => {
     const r = buildProxyInjection({ type: 'api_key', secret: 'S' });
     expect(Object.keys(r.headers).length).toBe(0);
     expect(Object.keys(r.query).length).toBe(0);
+  });
+});
+
+/**
+ * 百度 BCE：直接用官方文档《生成认证字符串》里的完整示例做向量。
+ * 来源 https://cloud.baidu.com/doc/Reference/s/njwvz1yfu「认证字符串示例」一节：
+ * AK=aaaa…、SK=bbbb…、时间 2015-04-27T08:23:49Z、有效期 1800，
+ * 期望 SigningKey 1d5ce5f4… 、Signature d74a0436… 都与文档逐字一致。
+ * 有这组向量就不靠「自己算的自己信」了。
+ */
+describe('百度 BCE 签名', () => {
+  const AK = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  const SK = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+  const TS = '2015-04-27T08:23:49Z';
+
+  it('CanonicalRequest 与官方示例逐字一致（含 query 排序、header 值 UriEncode）', () => {
+    const url = new URL('https://bj.bcebos.com/v1/test/myfolder/readme.txt?partNumber=9&uploadId=a44cc9bab11cbd156984767aad637851');
+    const headers: Record<string, string> = {
+      host: 'bj.bcebos.com',
+      'content-length': '8',
+      'content-md5': 'NFzcPqhviddjRNnSOGo4rw==',
+      'content-type': 'text/plain',
+      'x-bce-date': TS,
+    };
+    const signed = ['content-length', 'content-md5', 'content-type', 'host', 'x-bce-date'];
+    const cr = bceCanonicalRequest('PUT', url, headers, signed);
+    const expected = [
+      'PUT',
+      '/v1/test/myfolder/readme.txt',
+      'partNumber=9&uploadId=a44cc9bab11cbd156984767aad637851',
+      'content-length:8',
+      'content-md5:NFzcPqhviddjRNnSOGo4rw%3D%3D',
+      'content-type:text%2Fplain',
+      'host:bj.bcebos.com',
+      'x-bce-date:2015-04-27T08%3A23%3A49Z',
+    ].join('\n');
+    expect(cr).toBe(expected);
+  });
+
+  it('SigningKey 与 Signature 命中官方向量', () => {
+    const prefix = bceAuthStringPrefix(AK, TS, 1800);
+    expect(prefix).toBe(`bce-auth-v1/${AK}/${TS}/1800`);
+    const sk = bceSigningKey(SK, prefix);
+    expect(sk).toBe('1d5ce5f464064cbee060330d973218821825ac6952368a482a592e6615aef479');
+
+    const url = new URL('https://bj.bcebos.com/v1/test/myfolder/readme.txt?partNumber=9&uploadId=a44cc9bab11cbd156984767aad637851');
+    const headers: Record<string, string> = {
+      host: 'bj.bcebos.com',
+      'content-length': '8',
+      'content-md5': 'NFzcPqhviddjRNnSOGo4rw==',
+      'content-type': 'text/plain',
+      'x-bce-date': TS,
+    };
+    const cr = bceCanonicalRequest('PUT', url, headers, ['content-length', 'content-md5', 'content-type', 'host', 'x-bce-date']);
+    expect(bceSignature(sk, cr)).toBe('d74a04362e6a848f5b39b15421cb449427f419c95a480fd6b8cf9fc783e2999e');
+  });
+
+  it('注入时只签 host;x-bce-date，Authorization 三段格式正确且可按同一规范复算', () => {
+    const asset = { accessKeyId: AK, secretAccessKey: SK };
+    const url = new URL('https://bcc.bj.baidubce.com/v2/instance?marker=x&maxKeys=10');
+    const headers: Record<string, any> = {};
+    applyBceSignature(asset, 'GET', url, headers, { timestamp: TS });
+    expect(headers['x-bce-date']).toBe(TS);
+    expect(headers.host).toBe('bcc.bj.baidubce.com');
+    const parts = String(headers.Authorization).split('/');
+    // bce-auth-v1 / ak / ts / 1800 / host;x-bce-date / signature
+    expect(parts[0]).toBe('bce-auth-v1');
+    expect(parts[1]).toBe(AK);
+    expect(parts[2]).toBe(TS);
+    expect(parts[3]).toBe('1800');
+    expect(parts[4]).toBe('host;x-bce-date');
+    expect(parts[5]).toMatch(/^[0-9a-f]{64}$/);
+
+    const cr = bceCanonicalRequest('GET', url, headers as Record<string, string>, ['host', 'x-bce-date']);
+    const sk = bceSigningKey(SK, bceAuthStringPrefix(AK, TS, 1800));
+    expect(parts[5]).toBe(bceSignature(sk, cr));
+  });
+
+  it('换 SK 或换方法签名就变（不是常量）', () => {
+    const url = new URL('https://bcc.bj.baidubce.com/v2/instance');
+    const a: Record<string, any> = {};
+    const b: Record<string, any> = {};
+    const c: Record<string, any> = {};
+    applyBceSignature({ accessKeyId: AK, secretAccessKey: SK }, 'GET', url, a, { timestamp: TS });
+    applyBceSignature({ accessKeyId: AK, secretAccessKey: 'cccc' }, 'GET', url, b, { timestamp: TS });
+    applyBceSignature({ accessKeyId: AK, secretAccessKey: SK }, 'POST', url, c, { timestamp: TS });
+    expect(a.Authorization === b.Authorization).toBe(false);
+    expect(a.Authorization === c.Authorization).toBe(false);
   });
 });

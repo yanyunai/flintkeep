@@ -1032,8 +1032,9 @@ export const views = {
   'form.hint.project.envs': '只填变量名（如 STRIPE_SECRET_KEY），值请另建「密钥」资产',
   'form.hint.proxy.baseUrl': '走本地 HTTP 代理时转发到的 API 地址；宝塔一般用上面的面板地址，此项可留空',
   'form.hint.proxy.mode':
-    '给 Agent 用 Model B：真密钥由本机代理注入，不进 Agent 上下文。不用代理可留空。header=请求头、basic=账号密码、baota=宝塔签名、aws=AWS SigV4、aliyun=阿里云 RPC、tencent=腾讯云 TC3（需在「云服务」填服务名，如 cvm）',
+    '给 Agent 用 Model B：真密钥由本机代理注入，不进 Agent 上下文。不用代理可留空。header=请求头、basic=账号密码、baota=宝塔签名、aws=AWS SigV4、aliyun=阿里云 RPC、tencent=腾讯云 TC3（需在「云服务」填服务名，如 cvm）、baidu=百度智能云 BCE（bce-auth-v1，只签 host;x-bce-date）',
   'form.hint.proxy.header': '仅 mode=header 时有用：默认 Authorization: Bearer；若云厂商要 X-API-Key 等，填这里',
+  'form.proxyAliasBce': 'bce（同 baidu，旧值兼容）',
 
   // ---- 模型用量 ----
   'aiu.kicker': 'USAGE · 模型用量',

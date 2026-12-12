@@ -1061,9 +1061,10 @@ export const views = {
   'form.hint.proxy.baseUrl':
     'API address the local HTTP proxy forwards to; BT Panel usually uses the panel URL above, so this can stay empty',
   'form.hint.proxy.mode':
-    'For agents (Model B): the real key is injected by the local proxy and never reaches the agent context. Leave blank if unused. header / basic / baota / aws (SigV4) / aliyun (RPC) / tencent (TC3; set the cloud service name, e.g. cvm)',
+    'For agents (Model B): the real key is injected by the local proxy and never reaches the agent context. Leave blank if unused. header / basic / baota / aws (SigV4) / aliyun (RPC) / tencent (TC3; set the cloud service name, e.g. cvm) / baidu (BCE bce-auth-v1, signs host;x-bce-date only)',
   'form.hint.proxy.header':
     'Only used when mode=header: defaults to Authorization: Bearer; put X-API-Key and friends here',
+  'form.proxyAliasBce': 'bce (same as baidu, legacy value)',
 
   // ---- 模型用量 ----
   'aiu.kicker': 'USAGE · MODEL USAGE',

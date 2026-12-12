@@ -148,7 +148,8 @@ export interface Asset {
   // Model B 代理
   baseUrl?: string;
   proxyInject?: {
-    mode: 'header' | 'basic' | 'baota' | 'aws' | 'aliyun' | 'tencent';
+    /** baidu 与 bce 等价（bce 是协议名，老资产可能存的是它） */
+    mode: 'header' | 'basic' | 'baota' | 'aws' | 'aliyun' | 'tencent' | 'baidu' | 'bce';
     headerName?: string;
   };
 
