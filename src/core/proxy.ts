@@ -194,6 +194,76 @@ export function applyAwsSignature(asset: any, method: string, target: URL, heade
   headers['Authorization'] =
     `AWS4-HMAC-SHA256 Credential=${ak}/${scope}, SignedHeaders=${['host', 'x-amz-content-sha256', 'x-amz-date'].join(';')}, Signature=${sig}`;
 }
+/**
+ * 火山引擎 OpenAPI 签名（v4）：HMAC-SHA256，scope={date}/{region}/{service}/request。
+ * 与 AWS SigV4 形似但不同：算法名是 HMAC-SHA256（无 AWS4 前缀）、时间头是 x-date（不是 x-amz-date）、
+ * 正文哈希头是 x-content-sha256。只签 host;x-content-sha256;x-date 三项，避免调用方带来的
+ * content-type 与签名不一致（腾讯云踩过的坑）。
+ * 服务名取资产「云服务」：ecs / vpc / tos …；查安全组属于 vpc，需把云服务改成 vpc。
+ */
+export function volcSigningHeaders(opts: {
+  accessKeyId: string;
+  secretAccessKey: string;
+  region?: string;
+  service?: string;
+  method: string;
+  target: URL;
+  body?: string | Buffer;
+}): Record<string, string> {
+  const ak = opts.accessKeyId;
+  const sk = opts.secretAccessKey;
+  const region = opts.region || 'cn-beijing';
+  const service = opts.service || 'ecs';
+  const d = amzDate();
+  const shortDate = d.slice(0, 8);
+  const payloadHash = sha256hex(opts.body || '');
+  const signed = ['host', 'x-content-sha256', 'x-date'];
+  const headers: Record<string, string> = {
+    host: opts.target.host,
+    'x-date': d,
+    'x-content-sha256': payloadHash,
+  };
+  const canonicalHeaders = signed.map((h) => `${h}:${String(headers[h] ?? '').trim()}`).join('\n') + '\n';
+  const cr = [
+    opts.method.toUpperCase(),
+    opts.target.pathname || '/',
+    awsCanonicalQuery(opts.target),
+    canonicalHeaders,
+    signed.join(';'),
+    payloadHash,
+  ].join('\n');
+  const scope = `${shortDate}/${region}/${service}/request`;
+  const stringToSign = ['HMAC-SHA256', d, scope, sha256hex(cr)].join('\n');
+  const kDate = hmacSha256(sk, shortDate);
+  const kRegion = hmacSha256(kDate, region);
+  const kService = hmacSha256(kRegion, service);
+  const kSigning = hmacSha256(kService, 'request');
+  headers['Authorization'] =
+    `HMAC-SHA256 Credential=${ak}/${scope}, SignedHeaders=${signed.join(';')}, Signature=${hmacSha256(kSigning, stringToSign).toString('hex')}`;
+  return headers;
+}
+
+/** 给代理请求加火山签名（写 headers；白名单模块直接用 volcSigningHeaders 造请求头） */
+export function applyVolcSignature(
+  asset: any,
+  method: string,
+  target: URL,
+  headers: Record<string, string>,
+  body: string | Buffer
+): void {
+  Object.assign(
+    headers,
+    volcSigningHeaders({
+      accessKeyId: asset.accessKeyId,
+      secretAccessKey: asset.secretAccessKey,
+      region: asset.region,
+      service: asset.cloudService,
+      method,
+      target,
+      body,
+    })
+  );
+}
 /** 阿里云 RPC 规范百分号编码：仅 -_.~ 保留，其余（含 !'()*+ ）都要转 %XX 大写 */
 export function aliyunEnc(s: string): string {
   return encodeURIComponent(s)
@@ -465,6 +535,23 @@ export class ProxyServer {
     const mode = asset.proxyInject?.mode;
     const httpMethod = req.method || 'GET';
     if (mode === 'aws') applyAwsSignature(asset, httpMethod, target, headers as Record<string, string>, body || '');
+    else if (mode === 'volcengine' || mode === 'volc') {
+      // 火山引擎：AK/SK 缺一不可；服务名取资产「云服务」（ecs / vpc / tos …）
+      const ak = String(asset.accessKeyId || '');
+      const sk = String(asset.secretAccessKey || '');
+      if (!ak || !sk) {
+        const missing = [!ak && 'AccessKeyId', !sk && 'SecretAccessKey'].filter(Boolean).join(' / ');
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            error: `火山引擎签名缺少：${missing}`,
+            hint: '火山模式需要在资产里填 AccessKeyId / SecretAccessKey（火山引擎控制台 → 密钥管理），并把「云服务」填成接口所属服务名，如 ecs / vpc / tos。',
+          })
+        );
+        return;
+      }
+      applyVolcSignature(asset, httpMethod, target, headers as Record<string, string>, body || '');
+    }
     else if (mode === 'aliyun') applyAliyunSignature(asset, httpMethod, target);
     else if (mode === 'tencent') {
       const secretId = String(asset.accessKeyId || asset.secretId || '');

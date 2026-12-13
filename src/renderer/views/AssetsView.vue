@@ -12,6 +12,7 @@ import { uiTheme } from '../ui/appearance';
 import { typeUiColor } from '../ui/type-color';
 import { useT } from '../ui/i18n';
 import { copyText } from '../clipboard';
+import { brandIconOf } from '../ui/brand-logos';
 
 /** 页面骨架文案：useT 内部读 lang，模板渲染时自动订阅语言变化 */
 const tr = useT();
@@ -424,7 +425,7 @@ const typeCount = computed(() => props.groups.reduce((n, g) => n + g.types.lengt
             :key="c.key"
             :class="['meta', { mono: (c as any).mono }]"
             :title="String(c.get(a) ?? '')"
-          >{{ c.get(a) || '—' }}</span>
+          ><i v-if="c.key === 'provider'" class="brand-ic" v-html="brandIconOf(a.provider)"></i>{{ c.get(a) || '—' }}</span>
           <span class="tags">
             <i v-for="t in (a.tags || []).slice(0, 2)" :key="t" class="tag">{{ t }}</i>
             <!-- 超出 2 个收敛成「+N」徽章；悬停 title 看全量（docs/资产清单 P3-8） -->
@@ -530,6 +531,16 @@ const typeCount = computed(() => props.groups.reduce((n, g) => n + g.types.lengt
 <style scoped>
 /* 根容器自己铺底色：模板的 --bg/--text 只在 #mgui 上定义，
    不铺的话页面是透明的，浅色文字会落在旧的白底上，看起来像「字看不见」 */
+/* 平台图标：SVG 自带 100% 尺寸，品牌色由 brand-logos.ts 决定 */
+.brand-ic {
+  display: inline-block;
+  width: 15px;
+  height: 15px;
+  vertical-align: -3px;
+  margin-right: 6px;
+  flex: 0 0 auto;
+}
+
 [data-mgui] .mg-view {
   height: 100%;
   display: flex;

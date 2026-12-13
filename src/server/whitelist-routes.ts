@@ -52,7 +52,14 @@ export async function handleWhitelistRoutes(ctx: RouteCtx): Promise<boolean> {
     }
     try {
       const r = await listWhitelistOptions({
-        provider: provider === 'tencent' ? 'tencent' : 'aliyun',
+        provider:
+          provider === 'tencent'
+            ? 'tencent'
+            : provider === 'baidu'
+              ? 'baidu'
+              : provider === 'volcengine'
+                ? 'volcengine'
+                : 'aliyun',
         accessKeyId: acc.accessKeyId,
         accessKeySecret: acc.secretAccessKey,
         region,
@@ -69,7 +76,11 @@ export async function handleWhitelistRoutes(ctx: RouteCtx): Promise<boolean> {
         hint:
           provider === 'tencent'
             ? '拉取失败多为子账号缺少 VPC 只读权限（QcloudVPCReadOnlyAccess），或该地域未开通。也可以直接手填地域/模板 ID。'
-            : '拉取失败多为子账号缺少 ECS 只读权限（AliyunECSReadOnlyAccess），也可以直接手填地域/前缀列表 ID。',
+            : provider === 'baidu'
+              ? '拉取失败多为子账号缺少 BCE 安全组只读权限，也可以直接手填安全组 ID（g-xxxx）。'
+              : provider === 'volcengine'
+                ? '拉取失败多为子账号缺少 VPC 只读权限（vpc:DescribeSecurityGroups），也可以直接手填安全组 ID（sg-xxxx）。'
+                : '拉取失败多为子账号缺少 ECS 只读权限（AliyunECSReadOnlyAccess），也可以直接手填地域/前缀列表 ID。',
       });
     }
   }

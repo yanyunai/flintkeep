@@ -83,7 +83,11 @@ export async function handleAiUsageRoutes(ctx: AiUsageRouteCtx): Promise<boolean
     send(res, code, obj, headers);
     return true;
   };
-          const sub = p.slice('/api/ai-usage'.length) || '';
+          // 入口守卫：本模块只接 /api/ai-usage 前缀。少了这一层，下面的 404 兜底会把
+  // 首页与静态资源全部吞成「未知的模型用量接口」，前端整页打不开。
+  if (p !== '/api/ai-usage' && !p.startsWith('/api/ai-usage/')) return false;
+
+  const sub = p.slice('/api/ai-usage'.length) || '';
 
           if (sub === '/config' && req.method === 'GET') {
             return reply( 200, {

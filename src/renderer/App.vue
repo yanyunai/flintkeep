@@ -36,6 +36,7 @@ import { sideIcon } from './ui/icons';
 import { lang, useT, syncLangFromServer } from './ui/i18n';
 import { df } from '../shared/i18n';
 import { columnPool, formFieldsFor, defaultColumnKeys, customFormValue, customFieldLabel, isCustomSecret } from './field-registry';
+import { brandIconOf } from './ui/brand-logos';
 import type { FieldSchema } from '../core/field-schema';
 import type { AssetTypeDef } from '../core/asset-types';
 import { BUILTIN_TYPE_META } from '../core/asset-type-meta';
@@ -364,7 +365,7 @@ const PROXY_FIELDS = [
   {
     k: 'proxyInjectMode',
     labelKey: 'meta.field.proxyInjectMode',
-    select: ['', 'header', 'basic', 'baota', 'aws', 'aliyun', 'tencent', 'baidu', 'bce'],
+    select: ['', 'header', 'basic', 'baota', 'aws', 'aliyun', 'tencent', 'baidu', 'bce', 'volcengine'],
     full: true,
     hintKey: 'form.hint.proxy.mode',
   },
@@ -961,7 +962,7 @@ function openWlNew() {
   wlEditing.value = 'new';
 }
 function openWlEdit(b: any) {
-  wlForm.value = { ...b, targetId: b.prefixListId || b.addressTemplateId || '' };
+  wlForm.value = { ...b, targetId: b.prefixListId || b.addressTemplateId || b.securityGroupId || '' };
   wlEditing.value = b;
 }
 function closeWlForm() {
@@ -978,9 +979,12 @@ async function saveWl() {
     provider: f.provider,
     assetId: f.assetId,
     region: f.region,
-    securityGroupId: f.securityGroupId || undefined,
+    // 百度云 / 火山引擎的「目标」就是安全组本身：直接落到 securityGroupId（这个字段老数据里是备注性质，这里复用）
+    securityGroupId: wlIsSg(f.provider) ? f.targetId || undefined : f.securityGroupId || undefined,
     prefixListId: f.provider === 'aliyun' ? f.targetId || undefined : undefined,
     addressTemplateId: f.provider === 'tencent' ? f.targetId || undefined : undefined,
+    protocol: wlIsSg(f.provider) ? f.protocol || 'tcp' : undefined,
+    portRange: wlIsSg(f.provider) ? f.portRange || '1-65535' : undefined,
     enabled: f.enabled !== false,
   };
   if (wlEditing.value === 'new') await api('POST', '/whitelist/bindings', payload);
@@ -997,11 +1001,25 @@ async function toggleWl(b: any) {
   await api('PUT', '/whitelist/bindings/' + b.id, { enabled: !b.enabled });
   await loadWhitelist();
 }
+/** 百度云与火山引擎都是「安全组规则」模型：目标就是安全组本身，需要协议 + 端口 */
+function wlIsSg(p: string) {
+  return p === 'baidu' || p === 'volcengine';
+}
 function wlProviderLabel(p: string) {
-  return p === 'aliyun' ? tr('wl.vendor.aliyun') : p === 'tencent' ? tr('wl.vendor.tencent') : p;
+  return p === 'aliyun'
+    ? tr('wl.vendor.aliyun')
+    : p === 'tencent'
+      ? tr('wl.vendor.tencent')
+      : p === 'baidu'
+        ? tr('wl.vendor.baidu')
+        : p === 'volcengine'
+          ? tr('wl.vendor.volcengine')
+          : p;
 }
 function wlTarget(b: any) {
-  return b.provider === 'aliyun' ? b.prefixListId : b.addressTemplateId;
+  if (b.provider === 'aliyun') return b.prefixListId;
+  if (wlIsSg(b.provider)) return b.securityGroupId;
+  return b.addressTemplateId;
 }
 function wlResultTag(b: any) {
   if (!b.lastResult) return '—';
@@ -3748,7 +3766,7 @@ onMounted(() => {
               class="meta"
               :class="{ mono: (c as any).mono }"
               :title="String(c.get(a) ?? '') || undefined"
-            >{{ c.get(a) || '—' }}</td>
+            ><i v-if="c.key === 'provider'" class="brand-ic" v-html="brandIconOf(a.provider)"></i>{{ c.get(a) || '—' }}</td>
             <td class="tags-cell"><span v-for="t in (a.tags||[])" :key="t" class="tag sm">{{ t }}</span></td>
             <td class="ops">
               <button @click="openDetail(a)">查看</button>
@@ -5078,7 +5096,7 @@ onMounted(() => {
                 <input v-model="form[f.k]" :placeholder="f.label" />
               </label>
               <label v-for="f in formFieldList" :key="f.k" :class="{ 'with-hint': !!f.hint && !f.span2, 'full-row': f.textarea || f.full || f.secret, 'span-2': !!f.span2 }">
-                <span class="flabel" :title="f.hint || undefined">{{ f.label }}{{ f.secret ? tr('form.sensitive') : '' }}</span>
+                <span class="flabel" :title="f.hint || undefined"><i v-if="f.k === 'provider'" class="brand-ic lg" v-html="brandIconOf(form[f.k])"></i>{{ f.label }}{{ f.secret ? tr('form.sensitive') : '' }}</span>
                 <span v-if="f.hint && !f.span2" class="fhint">{{ f.hint }}</span>
                 <template v-if="f.catalogKey">
                   <div class="combo-row">
@@ -5271,6 +5289,8 @@ onMounted(() => {
             <select v-model="wlForm.provider">
               <option value="aliyun">阿里云（前缀列表）</option>
               <option value="tencent">腾讯云（地址模板）</option>
+              <option value="baidu">百度云（安全组规则）</option>
+              <option value="volcengine">火山引擎（安全组规则）</option>
             </select>
           </label>
           <label class="full">云账号（AK/SK 从燧垒取，不落盘）
@@ -5293,7 +5313,7 @@ onMounted(() => {
           <label>安全组 ID（可选）
             <input v-model="wlForm.securityGroupId" placeholder="sg-xxxx" />
           </label>
-          <label class="full">{{ wlForm.provider === 'aliyun' ? '前缀列表' : '地址模板' }}
+          <label class="full">{{ wlForm.provider === 'aliyun' ? '前缀列表' : wlIsSg(wlForm.provider) ? '安全组' : '地址模板' }}
             <select v-if="wlTargets.length" v-model="wlForm.targetId">
               <option value="">（请选择）</option>
               <option v-if="wlForm.targetId && !wlTargets.some((t: any) => t.id === wlForm.targetId)" :value="wlForm.targetId">
@@ -5301,8 +5321,19 @@ onMounted(() => {
               </option>
               <option v-for="t in wlTargets" :key="t.id" :value="t.id">{{ t.name }}{{ t.desc ? ' · ' + t.desc : '' }}</option>
             </select>
-            <input v-else v-model="wlForm.targetId" :placeholder="wlForm.provider === 'aliyun' ? 'pl-xxxx' : 'atm-xxxx'" />
+            <input v-else v-model="wlForm.targetId" :placeholder="wlForm.provider === 'aliyun' ? 'pl-xxxx' : wlIsSg(wlForm.provider) ? 'g-xxxxxxxx' : 'atm-xxxx'" />
           </label>
+          <template v-if="wlIsSg(wlForm.provider)">
+            <label>协议
+              <select v-model="wlForm.protocol">
+                <option value="tcp">tcp</option>
+                <option value="udp">udp</option>
+              </select>
+            </label>
+            <label>端口范围
+              <input v-model="wlForm.portRange" placeholder="1-65535" />
+            </label>
+          </template>
           <div class="full wl-opt">
             <button :disabled="wlOptBusy || !wlForm.assetId" @click="loadWlOptions(false); if (wlForm.region) loadWlOptions(true)">
               {{ wlOptBusy ? '拉取中…' : '重新拉取' }}
@@ -5326,6 +5357,12 @@ onMounted(() => {
             安全组规则里<strong>引用</strong>该模板即自动放行 —— 所以真正被更新的是地址模板，
             「安全组 ID」只是备注、不填也能跑。模板需在腾讯云控制台
             「私有网络 VPC → IP 地址模板」先建好，然后回来在上面选中它。
+          </template>
+          <template v-else-if="wlIsSg(wlForm.provider)">
+            {{ wlForm.provider === 'volcengine' ? '火山引擎' : '百度云' }}的原理：直接把安全组规则里「该协议 / 该端口」的来源 IP 收敛成当前公网 IP——
+            先<strong>授权</strong>新 IP、读回确认落地后再<strong>撤销</strong>旧 IP（顺序不能反，否则会出现白名单空窗）。
+            百度云安全组不能引用 IP 地址组，火山这里也按规则本身改；只动 ingress 下同协议同端口的规则，
+            业务端口和出站规则不碰。
           </template>
           <template v-else>
             阿里云的原理：更新 ECS <strong>前缀列表</strong> 的条目（移除旧 IP + 加入当前 IP），
@@ -5941,6 +5978,10 @@ nav button.on { color: var(--accent); border-bottom: 2px solid var(--accent); }
   font-weight: 500;
 }
 .type-tag, .chips .chip-type { border: 1px solid transparent; }
+/* 平台图标：列表 16px、表单 18px。SVG 自带 100% 尺寸，颜色由 brand-logos.ts 决定 */
+.brand-ic { display: inline-block; width: 16px; height: 16px; vertical-align: -3px; margin-right: 6px; flex: 0 0 auto; }
+.brand-ic.lg { width: 18px; height: 18px; vertical-align: -4px; margin-right: 7px; }
+.brand-ic:empty { display: none; }
 .type-tag.t-project, .chips .chip-type.t-project { background: #d9f3ef; color: #0a7d6c; border-color: #b3e2da; }
 .type-tag.t-server, .chips .chip-type.t-server { background: #ddf4ff; color: #0550ae; border-color: #a5d6ff; }
 .type-tag.t-ssh_key, .chips .chip-type.t-ssh_key { background: #dafbe1; color: #116329; border-color: #4ac26b; }

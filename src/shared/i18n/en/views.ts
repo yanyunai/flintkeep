@@ -365,6 +365,8 @@ export const views = {
   'wl.confirm.remove': 'Delete whitelist binding "{name}"?',
   'wl.vendor.aliyun': 'Aliyun',
   'wl.vendor.tencent': 'Tencent Cloud',
+  'wl.vendor.baidu': 'Baidu Cloud',
+  'wl.vendor.volcengine': 'Volcengine',
   'wl.result.ok': '✓ OK',
   'wl.result.skipped': '⤼ Skipped',
   'wl.result.fail': '✗ Failed',

@@ -149,7 +149,8 @@ export interface Asset {
   baseUrl?: string;
   proxyInject?: {
     /** baidu 与 bce 等价（bce 是协议名，老资产可能存的是它） */
-    mode: 'header' | 'basic' | 'baota' | 'aws' | 'aliyun' | 'tencent' | 'baidu' | 'bce';
+    /** volcengine 与 volc 等价（volc 是简写，老资产可能存它）；火山签名见 applyVolcSignature */
+    mode: 'header' | 'basic' | 'baota' | 'aws' | 'aliyun' | 'tencent' | 'baidu' | 'bce' | 'volcengine' | 'volc';
     headerName?: string;
   };
 

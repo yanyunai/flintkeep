@@ -1,9 +1,10 @@
 import * as crypto from 'crypto';
 import * as fs from 'fs';
+import * as https from 'https';
 import * as path from 'path';
 import type { Vault } from './vault';
 import { detectPublicIp, type DetectOptions } from './ipdetect';
-import { aliyunSignature, aliyunEnc } from './proxy';
+import { aliyunSignature, aliyunEnc, applyBceSignature, volcSigningHeaders } from './proxy';
 import { tcloudCall } from './tcloud';
 
 /**
@@ -17,7 +18,7 @@ import { tcloudCall } from './tcloud';
  *   AddressesExtra 本身就是整体替换，直接传当前 IP 即可。
  */
 
-export type WhitelistProvider = 'aliyun' | 'tencent';
+export type WhitelistProvider = 'aliyun' | 'tencent' | 'baidu' | 'volcengine';
 
 export interface WhitelistBinding {
   id: string;
@@ -31,6 +32,9 @@ export interface WhitelistBinding {
   prefixListId?: string;
   /** 腾讯云：地址模板 ID */
   addressTemplateId?: string;
+  /** 百度云：改哪个端口的来源 IP 规则（默认 tcp / 1-65535） */
+  protocol?: string;
+  portRange?: string;
   enabled: boolean;
   lastIp?: string;
   lastRunAt?: string;
@@ -388,6 +392,457 @@ export async function aliyunListPrefixLists(opts: {
   }));
 }
 
+// ===== 百度云：直接改安全组规则（bce-auth-v1 签名）=====
+// 百度云安全组规则**不能引用 IP 地址组**（实测：授权/更新/撤销三份接口文档 ipSet 命中为 0，
+// 规则字段只有 sourceIp / sourceGroupId），所以用不了阿里前缀列表、腾讯地址模板那套「改一处处处生效」。
+// 这里走「读现网规则 → 算差集 → 先授权新 IP、再撤销旧 IP」，顺序反了会出现白名单空窗。
+
+/** 百度云地域（安全组属 BCC 产品线，Host 形如 bcc.bj.baidubce.com） */
+export const BAIDU_REGIONS: CloudOption[] = [
+  { id: 'bj', name: '北京' },
+  { id: 'gz', name: '广州' },
+  { id: 'su', name: '苏州' },
+  { id: 'hkg', name: '香港' },
+];
+
+export function baiduApiHost(region: string): string {
+  return `bcc.${String(region || 'bj').trim()}.baidubce.com`;
+}
+
+export interface BaiduSgRule {
+  remark?: string;
+  direction?: string;
+  ethertype?: string;
+  portRange?: string;
+  protocol?: string;
+  sourceGroupId?: string;
+  sourceIp?: string;
+}
+
+/** 裸 IP → CIDR：百度云读回的是 203.0.113.7/32，撤销时形态必须一致，否则 404 */
+export function toBaiduCidr(ip: string): string {
+  const v = String(ip || '').trim();
+  if (!v) return '';
+  return v.includes('/') ? v : `${v}/32`;
+}
+
+/**
+ * 算「该加什么、该撤什么」。只处理 ingress + 同协议 + 同端口、且来源不是安全组的规则；
+ * 业务端口、出站规则一律不碰。
+ */
+export function diffBaiduSgRules(
+  existing: BaiduSgRule[],
+  desiredIps: string[],
+  protocol: string,
+  portRange: string
+): { toAdd: BaiduSgRule[]; toRevoke: BaiduSgRule[] } {
+  const want = new Set(desiredIps.map(toBaiduCidr).filter(Boolean));
+  const proto = String(protocol || 'tcp').toLowerCase();
+  const range = String(portRange || '1-65535');
+  const sameScope = (r: BaiduSgRule) =>
+    String(r.direction || '').toLowerCase() === 'ingress' &&
+    String(r.protocol || '').toLowerCase() === proto &&
+    String(r.portRange || '') === range &&
+    !String(r.sourceGroupId || '').trim();
+  const mine = existing.filter(sameScope);
+  const have = new Set(mine.map((r) => String(r.sourceIp || '').trim()));
+  const toRevoke = mine.filter((r) => !want.has(String(r.sourceIp || '').trim()));
+  const toAdd: BaiduSgRule[] = [];
+  for (const ip of want) {
+    if (have.has(ip)) continue;
+    toAdd.push({
+      remark: 'flintkeep-whitelist',
+      direction: 'ingress',
+      ethertype: 'IPv4',
+      portRange: range,
+      protocol: proto,
+      sourceIp: ip,
+      sourceGroupId: '',
+    });
+  }
+  return { toAdd, toRevoke };
+}
+
+/** BCE 签名的 HTTPS 调用（不用 fetch：设置 content-length 会被 undici 拦） */
+async function baiduCall(opts: {
+  accessKeyId: string;
+  accessKeySecret: string;
+  region: string;
+  method: string;
+  path: string;
+  body?: any;
+}): Promise<any> {
+  const url = new URL(`https://${baiduApiHost(opts.region)}${opts.path}`);
+  const headers: Record<string, string> = { host: url.host, 'content-type': 'application/json;charset=utf-8' };
+  applyBceSignature(
+    { accessKeyId: opts.accessKeyId, secretAccessKey: opts.accessKeySecret },
+    opts.method,
+    url,
+    headers
+  );
+  const payload = opts.body ? Buffer.from(JSON.stringify(opts.body)) : undefined;
+  if (payload) headers['content-length'] = String(payload.length);
+  const res = await new Promise<{ status: number; text: string }>((resolve, reject) => {
+    const req = https.request(url, { method: opts.method, headers }, (r) => {
+      let t = '';
+      r.setEncoding('utf8');
+      r.on('data', (d) => (t += d));
+      r.on('end', () => resolve({ status: r.statusCode || 0, text: t }));
+    });
+    req.on('error', reject);
+    if (payload) req.write(payload);
+    req.end();
+  });
+  if (res.status >= 400) {
+    let reason = res.text.slice(0, 200);
+    try {
+      const j = JSON.parse(res.text);
+      reason = j.message || j.code || reason;
+    } catch {
+      /* 非 JSON 错误体，保留原文 */
+    }
+    throw new Error(`${opts.method} ${opts.path.split('?')[0]} → HTTP ${res.status} ${reason}`);
+  }
+  if (!res.text) return null;
+  try {
+    return JSON.parse(res.text);
+  } catch {
+    return { raw: res.text };
+  }
+}
+
+/** 拉某地域下的安全组（绑定表单的目标下拉用） */
+export async function baiduListSecurityGroups(opts: {
+  accessKeyId: string;
+  accessKeySecret: string;
+  region: string;
+}): Promise<CloudOption[]> {
+  const j = await baiduCall({
+    ...opts,
+    method: 'GET',
+    path: `/v2/securityGroup?region=${encodeURIComponent(opts.region)}&maxKeys=100`,
+  });
+  const list = Array.isArray(j?.securityGroups) ? j.securityGroups : [];
+  return list.map((g: any) => ({
+    id: String(g.id),
+    name: String(g.name || g.id),
+    desc: g.desc ? String(g.desc) : undefined,
+  }));
+}
+
+/** 同步一个安全组：把该协议/端口的来源 IP 收敛到当前公网 IP（先加后删） */
+export async function baiduUpdateSecurityGroup(opts: {
+  accessKeyId: string;
+  accessKeySecret: string;
+  region: string;
+  securityGroupId: string;
+  ips: string[];
+  protocol?: string;
+  portRange?: string;
+}): Promise<{ ok: boolean; message: string }> {
+  const protocol = String(opts.protocol || 'tcp').trim().toLowerCase() || 'tcp';
+  const portRange = String(opts.portRange || '1-65535').trim() || '1-65535';
+  const sgPath = `/v2/securityGroup/${encodeURIComponent(opts.securityGroupId)}`;
+  const sg = await baiduCall({ ...opts, method: 'GET', path: sgPath });
+  const existing: BaiduSgRule[] = Array.isArray(sg?.rules) ? sg.rules : [];
+  const { toAdd, toRevoke } = diffBaiduSgRules(existing, opts.ips, protocol, portRange);
+
+  let added = 0;
+  for (const rule of toAdd) {
+    await baiduCall({ ...opts, method: 'PUT', path: `${sgPath}?authorizeRule`, body: { rule } });
+    added += 1;
+  }
+
+  let revoked = 0;
+  try {
+    for (const rule of toRevoke) {
+      // 撤销要带读回的原始六元组，删字段会 404
+      const body = {
+        rule: {
+          remark: rule.remark || '',
+          direction: rule.direction || 'ingress',
+          portRange: rule.portRange || portRange,
+          protocol: rule.protocol || protocol,
+          sourceIp: rule.sourceIp || '',
+          sourceGroupId: rule.sourceGroupId || '',
+        },
+      };
+      await baiduCall({ ...opts, method: 'PUT', path: `${sgPath}?revokeRule`, body });
+      revoked += 1;
+    }
+  } catch (e) {
+    // 已经加上新 IP、但旧规则没撤掉：安全组只会被放宽，必须说清楚而不是报成功
+    return {
+      ok: false,
+      message: `已授权 ${added} 条，但撤销旧规则失败：${(e as Error).message}（白名单已放宽，请到控制台人工清理）`,
+    };
+  }
+
+  if (!added && !revoked) {
+    return { ok: true, message: `安全组已是当前 IP（${opts.ips.join(', ')}），无需变更` };
+  }
+  return { ok: true, message: `已授权 ${added} 条、撤销 ${revoked} 条（${protocol}/${portRange}）` };
+}
+
+// ===== 火山引擎（volcengine）=====
+// 与百度同一套思路：安全组规则按「协议 + 端口 + 来源 CIDR」收敛。火山规则是五元组
+// （SecurityGroupId + Protocol + PortStart/PortEnd + CidrIp + Policy），撤销按同样五元组匹配，
+// 所以先授权当前 IP、读回确认后再撤销旧 IP。Authorize/Revoke 都是异步任务，
+// 返回 200 只代表受理——必须读回确认，否则撤销旧规则会造成白名单空窗。
+
+export const VOLC_REGIONS: CloudOption[] = [
+  { id: 'cn-beijing', name: '华北·北京' },
+  { id: 'cn-shanghai', name: '华东·上海' },
+  { id: 'cn-guangzhou', name: '华南·广州' },
+];
+
+/** 火山 OpenAPI 统一入口（service 走签名 scope，不用子域名） */
+export function volcApiHost(): string {
+  return 'open.volcengineapi.com';
+}
+
+export interface VolcSgRule {
+  SecurityGroupRuleId?: string;
+  Direction?: string;
+  Protocol?: string;
+  PortStart?: number;
+  PortEnd?: number;
+  CidrIp?: string;
+  SourceGroupId?: string;
+  PrefixListId?: string;
+  Policy?: string;
+  Priority?: number;
+  Description?: string;
+}
+
+/** 裸 IP → CIDR：火山读回的是 203.0.113.7/32，撤销时形态要一致 */
+export function toVolcCidr(ip: string): string {
+  const v = String(ip || '').trim();
+  if (!v) return '';
+  return v.includes('/') ? v : `${v}/32`;
+}
+
+/** 「22」「22-22」「1-65535」→ 端口区间；非法值按全端口处理并夹在 1..65535 */
+export function parseVolcPortRange(range: string): { start: number; end: number } {
+  const m = /^\s*(\d{1,5})(?:\s*-\s*(\d{1,5}))?\s*$/.exec(String(range || ''));
+  if (!m) return { start: 1, end: 65535 };
+  const clamp = (n: number) => Math.max(1, Math.min(65535, n));
+  const a = clamp(Number(m[1]));
+  const b = m[2] ? clamp(Number(m[2])) : a;
+  return { start: Math.min(a, b), end: Math.max(a, b) };
+}
+
+/**
+ * 算「该加什么、该撤什么」。只处理 ingress + accept + 同协议 + 同端口、来源是 CIDR 的规则；
+ * 引用安全组/前缀列表的规则、出站规则、业务端口一律不碰。
+ */
+export function diffVolcSgRules(
+  existing: VolcSgRule[],
+  desiredIps: string[],
+  protocol: string,
+  portRange: string
+): { toAdd: VolcSgRule[]; toRevoke: VolcSgRule[] } {
+  const { start, end } = parseVolcPortRange(portRange);
+  const proto = String(protocol || 'tcp').toLowerCase() || 'tcp';
+  const want = new Set(desiredIps.map(toVolcCidr).filter(Boolean));
+  const sameScope = (r: VolcSgRule) =>
+    String(r.Direction || 'ingress').toLowerCase() === 'ingress' &&
+    String(r.Protocol || '').toLowerCase() === proto &&
+    Number(r.PortStart) === start &&
+    Number(r.PortEnd) === end &&
+    String(r.Policy || 'accept').toLowerCase() === 'accept' &&
+    !String(r.SourceGroupId || '').trim() &&
+    !String(r.PrefixListId || '').trim();
+  const mine = existing.filter(sameScope);
+  const have = new Set(mine.map((r) => String(r.CidrIp || '').trim()));
+  const toRevoke = mine.filter((r) => !want.has(String(r.CidrIp || '').trim()));
+  const toAdd: VolcSgRule[] = [];
+  for (const cidr of want) {
+    if (have.has(cidr)) continue;
+    toAdd.push({
+      CidrIp: cidr,
+      Protocol: proto,
+      PortStart: start,
+      PortEnd: end,
+      Policy: 'accept',
+      Priority: 100,
+      Description: 'flintkeep-whitelist',
+    });
+  }
+  return { toAdd, toRevoke };
+}
+
+/** 火山 OpenAPI 调用：GET + query，签名一律用 vpc 服务（安全组属于私有网络） */
+async function volcCall(opts: {
+  accessKeyId: string;
+  accessKeySecret: string;
+  region: string;
+  action: string;
+  query?: Record<string, string>;
+}): Promise<any> {
+  const url = new URL(`https://${volcApiHost()}/`);
+  url.searchParams.set('Action', opts.action);
+  url.searchParams.set('Version', '2020-04-01');
+  url.searchParams.set('Region', opts.region);
+  for (const [k, v] of Object.entries(opts.query || {})) url.searchParams.set(k, String(v));
+  const headers = volcSigningHeaders({
+    accessKeyId: opts.accessKeyId,
+    secretAccessKey: opts.accessKeySecret,
+    region: opts.region,
+    service: 'vpc',
+    method: 'GET',
+    target: url,
+  });
+  const res = await new Promise<{ status: number; text: string }>((resolve, reject) => {
+    const req = https.request(url, { method: 'GET', headers }, (r) => {
+      let t = '';
+      r.setEncoding('utf8');
+      r.on('data', (d) => (t += d));
+      r.on('end', () => resolve({ status: r.statusCode || 0, text: t }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+  if (res.status >= 400) {
+    let reason = res.text.slice(0, 200);
+    try {
+      const j = JSON.parse(res.text);
+      const e = j?.ResponseMetadata?.Error;
+      reason = e?.Message || e?.Code || reason;
+    } catch {
+      /* 非 JSON 错误体，保留原文 */
+    }
+    throw new Error(`${opts.action} → HTTP ${res.status} ${reason}`);
+  }
+  if (!res.text) return null;
+  try {
+    return JSON.parse(res.text);
+  } catch {
+    return { raw: res.text };
+  }
+}
+
+async function volcIngressRules(opts: {
+  accessKeyId: string;
+  accessKeySecret: string;
+  region: string;
+  securityGroupId: string;
+}): Promise<VolcSgRule[]> {
+  const j = await volcCall({
+    accessKeyId: opts.accessKeyId,
+    accessKeySecret: opts.accessKeySecret,
+    region: opts.region,
+    action: 'DescribeSecurityGroupAttributes',
+    query: { SecurityGroupId: opts.securityGroupId },
+  });
+  const perms = Array.isArray(j?.Result?.Permissions) ? (j.Result.Permissions as VolcSgRule[]) : [];
+  return perms.filter((p) => String(p.Direction || 'ingress').toLowerCase() === 'ingress');
+}
+
+/** 拉某地域下的安全组（绑定表单的目标下拉用） */
+export async function volcListSecurityGroups(opts: {
+  accessKeyId: string;
+  accessKeySecret: string;
+  region: string;
+}): Promise<CloudOption[]> {
+  const j = await volcCall({
+    accessKeyId: opts.accessKeyId,
+    accessKeySecret: opts.accessKeySecret,
+    region: opts.region,
+    action: 'DescribeSecurityGroups',
+    query: { MaxResults: '100' },
+  });
+  const list = Array.isArray(j?.Result?.SecurityGroups) ? j.Result.SecurityGroups : [];
+  return list.map((g: any) => ({
+    id: String(g.SecurityGroupId),
+    name: String(g.SecurityGroupName || g.SecurityGroupId),
+    desc: g.Description ? String(g.Description) : undefined,
+  }));
+}
+
+/** 收敛一个安全组：先授权当前 IP → 读回确认 → 再撤销旧规则 */
+export async function volcUpdateSecurityGroup(opts: {
+  accessKeyId: string;
+  accessKeySecret: string;
+  region: string;
+  securityGroupId: string;
+  ips: string[];
+  protocol?: string;
+  portRange?: string;
+}): Promise<{ ok: boolean; message: string }> {
+  const protocol = String(opts.protocol || 'tcp').trim().toLowerCase() || 'tcp';
+  const portRange = String(opts.portRange || '1-65535').trim() || '1-65535';
+  const base = { accessKeyId: opts.accessKeyId, accessKeySecret: opts.accessKeySecret, region: opts.region };
+  const want = new Set(opts.ips.map(toVolcCidr).filter(Boolean));
+
+  const existing = await volcIngressRules({ ...base, securityGroupId: opts.securityGroupId });
+  const { toAdd, toRevoke } = diffVolcSgRules(existing, opts.ips, protocol, portRange);
+
+  let added = 0;
+  for (const rule of toAdd) {
+    await volcCall({
+      ...base,
+      action: 'AuthorizeSecurityGroupIngress',
+      query: {
+        SecurityGroupId: opts.securityGroupId,
+        Protocol: String(rule.Protocol),
+        PortStart: String(rule.PortStart),
+        PortEnd: String(rule.PortEnd),
+        CidrIp: String(rule.CidrIp),
+        Policy: 'accept',
+        Priority: String(rule.Priority),
+        Description: String(rule.Description || 'flintkeep-whitelist'),
+      },
+    });
+    added += 1;
+  }
+
+  if (added) {
+    let seen = false;
+    for (let i = 0; i < 5 && !seen; i++) {
+      await new Promise((r) => setTimeout(r, 1200));
+      const now = await volcIngressRules({ ...base, securityGroupId: opts.securityGroupId });
+      seen = now.some((r) => want.has(String(r.CidrIp || '').trim()));
+    }
+    if (!seen) {
+      return {
+        ok: false,
+        message: `已提交 ${added} 条授权，但读回未确认落地（异步任务可能仍在执行）；为避免白名单空窗，未撤销旧规则，请稍后核对`,
+      };
+    }
+  }
+
+  let revoked = 0;
+  try {
+    for (const rule of toRevoke) {
+      await volcCall({
+        ...base,
+        action: 'RevokeSecurityGroupIngress',
+        query: {
+          SecurityGroupId: opts.securityGroupId,
+          Protocol: String(rule.Protocol || protocol),
+          PortStart: String(rule.PortStart),
+          PortEnd: String(rule.PortEnd),
+          CidrIp: String(rule.CidrIp || ''),
+          Policy: 'accept',
+          Priority: String(rule.Priority ?? 100),
+        },
+      });
+      revoked += 1;
+    }
+  } catch (e) {
+    return {
+      ok: false,
+      message: `已授权 ${added} 条，但撤销旧规则失败：${(e as Error).message}（白名单已放宽，请到控制台人工清理）`,
+    };
+  }
+
+  if (!added && !revoked) {
+    return { ok: true, message: `安全组已是当前 IP（${opts.ips.join(', ')}），无需变更` };
+  }
+  return { ok: true, message: `已授权 ${added} 条、撤销 ${revoked} 条（${protocol}/${portRange}）` };
+}
+
 /** 统一入口：按厂商拉「地域 + 白名单目标」下拉数据；region 为空则只拉地域 */
 export async function listWhitelistOptions(opts: {
   provider: WhitelistProvider;
@@ -397,6 +852,16 @@ export async function listWhitelistOptions(opts: {
   /** 账号资产上填的地域，用作拉取地域列表时的兜底 */
   fallbackRegion?: string;
 }): Promise<{ regions: CloudOption[]; targets: CloudOption[] }> {
+  if (opts.provider === 'volcengine') {
+    const targets = opts.region
+      ? await volcListSecurityGroups({
+          accessKeyId: opts.accessKeyId,
+          accessKeySecret: opts.accessKeySecret,
+          region: opts.region,
+        })
+      : [];
+    return { regions: VOLC_REGIONS, targets };
+  }
   if (opts.provider === 'tencent') {
     const regions = await tencentListRegions({
       secretId: opts.accessKeyId,
@@ -411,6 +876,17 @@ export async function listWhitelistOptions(opts: {
         })
       : [];
     return { regions, targets };
+  }
+  if (opts.provider === 'baidu') {
+    // 百度云地域是固定短码（bj/gz/su/hkg），不需要额外调接口
+    const targets = opts.region
+      ? await baiduListSecurityGroups({
+          accessKeyId: opts.accessKeyId,
+          accessKeySecret: opts.accessKeySecret,
+          region: opts.region,
+        })
+      : [];
+    return { regions: BAIDU_REGIONS, targets };
   }
   const regions = await aliyunListRegions({
     accessKeyId: opts.accessKeyId,
@@ -521,6 +997,52 @@ export async function runBinding(
       return finish({ bindingId: binding.id, provider: binding.provider, ok: r.ok, ip: ips[0], ips, message: r.message });
     } catch (e) {
       return finish({ bindingId: binding.id, provider: binding.provider, ok: false, ips, message: '调用阿里云失败: ' + (e as Error).message });
+    }
+  }
+
+  if (binding.provider === 'baidu') {
+    if (!binding.securityGroupId) {
+      return finish({ bindingId: binding.id, provider: binding.provider, ok: false, message: '缺少安全组 ID (securityGroupId)' });
+    }
+    if (!binding.region) {
+      return finish({ bindingId: binding.id, provider: binding.provider, ok: false, message: '缺少地域（region），百度云调用必须指定地域' });
+    }
+    try {
+      const r = await baiduUpdateSecurityGroup({
+        accessKeyId: ak,
+        accessKeySecret: sk,
+        region: binding.region,
+        securityGroupId: binding.securityGroupId,
+        ips,
+        protocol: binding.protocol,
+        portRange: binding.portRange,
+      });
+      return finish({ bindingId: binding.id, provider: binding.provider, ok: r.ok, ip: ips[0], ips, message: r.message });
+    } catch (e) {
+      return finish({ bindingId: binding.id, provider: binding.provider, ok: false, ips, message: '调用百度云失败: ' + (e as Error).message });
+    }
+  }
+
+  if (binding.provider === 'volcengine') {
+    if (!binding.securityGroupId) {
+      return finish({ bindingId: binding.id, provider: binding.provider, ok: false, message: '缺少安全组 ID (securityGroupId)' });
+    }
+    if (!binding.region) {
+      return finish({ bindingId: binding.id, provider: binding.provider, ok: false, message: '缺少地域（region），火山引擎调用必须指定地域' });
+    }
+    try {
+      const r = await volcUpdateSecurityGroup({
+        accessKeyId: ak,
+        accessKeySecret: sk,
+        region: binding.region,
+        securityGroupId: binding.securityGroupId,
+        ips,
+        protocol: binding.protocol,
+        portRange: binding.portRange,
+      });
+      return finish({ bindingId: binding.id, provider: binding.provider, ok: r.ok, ip: ips[0], ips, message: r.message });
+    } catch (e) {
+      return finish({ bindingId: binding.id, provider: binding.provider, ok: false, ips, message: '调用火山引擎失败: ' + (e as Error).message });
     }
   }
 

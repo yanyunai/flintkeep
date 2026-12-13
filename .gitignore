@@ -30,3 +30,6 @@ build/
 
 # CLI 运行时锁文件
 .arkcli-update-execution-*.lock
+
+# 内部工作记录 / 分析（不进任何仓库，发布脚本也按此排除）
+docs-internal/

@@ -228,7 +228,7 @@ export const BUILTIN_FIELDS: Record<string, BuiltinField[]> = {
       key: 'proxyInjectMode',
       label: '代理注入模式',
       kind: 'select',
-      options: ['', 'header', 'basic', 'baota', 'aws', 'aliyun', 'tencent', 'baidu', 'bce'],
+      options: ['', 'header', 'basic', 'baota', 'aws', 'aliyun', 'tencent', 'baidu', 'bce', 'volcengine'],
       hint: 'form.hint.api.proxyMode',
       full: true,
       formDefault: true,

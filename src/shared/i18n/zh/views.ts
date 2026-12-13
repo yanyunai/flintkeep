@@ -361,6 +361,8 @@ export const views = {
   'wl.confirm.remove': '确认删除白名单绑定「{name}」？',
   'wl.vendor.aliyun': '阿里云',
   'wl.vendor.tencent': '腾讯云',
+  'wl.vendor.baidu': '百度云',
+  'wl.vendor.volcengine': '火山引擎',
   'wl.result.ok': '✓ 成功',
   'wl.result.skipped': '⤼ 跳过',
   'wl.result.fail': '✗ 失败',
