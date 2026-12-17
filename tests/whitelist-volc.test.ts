@@ -77,7 +77,7 @@ describe('diffVolcSgRules', () => {
   });
 
   it('引用安全组 / 前缀列表的规则不动', () => {
-    const byGroup = rule({ CidrIp: '', SourceGroupId: 'sg-3va4alizbbsao1w7k93xprrni' });
+    const byGroup = rule({ CidrIp: '', SourceGroupId: 'sg-example0000000000000000' });
     const byList = rule({ CidrIp: '', PrefixListId: 'pl-123' });
     const r = diffVolcSgRules([byGroup, byList], [ip], 'tcp', '22');
     expect(r.toRevoke).toHaveLength(0);
